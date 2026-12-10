@@ -64,8 +64,24 @@ const eventFields = {
   snapshot: ['mappings'],
   sample: ['weight', 'frames'],
   gap: ['lostSamples'],
+  page: ['mapping', 'page', 'digest'],
   seal: ['samples', 'lostSamples'],
 };
+
+const MAX_PAGE_WITNESSES = 32768;
+const ABSENT = 'absent';
+
+function pageDigest(value) {
+  requireEvidence(value === ABSENT || /^[0-9a-f]{64}$/.test(value), 'INVALID_INPUT',
+    'page digest must be absent or a lowercase SHA-256 digest');
+  return value;
+}
+
+function pageWitness(row) {
+  const id = identifier(row.mapping, 'mapping id');
+  const index = integer(row.page, 'page witness index', 0, 0xffffffff);
+  return { mapping: id, page: index, digest: pageDigest(row.digest) };
+}
 
 function checkEvent(row, header, expected) {
   const keys = row && Object.hasOwn(eventFields, row.kind) ? eventFields[row.kind] : null;
@@ -94,6 +110,9 @@ function checkEvent(row, header, expected) {
       break;
     case 'gap':
       integer(row.lostSamples, 'lost sample weight', 0, MAX_RECORDS * MAX_SAMPLE_WEIGHT);
+      break;
+    case 'page':
+      row.witness = pageWitness(row, header);
       break;
     case 'seal':
       integer(row.samples, 'sealed sample weight', 0, MAX_RECORDS * MAX_SAMPLE_WEIGHT);
@@ -137,6 +156,7 @@ export function readCapture(bytes) {
     let sealed = false;
     let samples = 0;
     let lostSamples = 0;
+    let witnesses = 0;
     for (const { line, row } of iterator) {
       try {
         requireEvidence(!sealed, 'CAPTURE_SEQUENCE', 'unexpected record after the seal');
@@ -155,6 +175,11 @@ export function readCapture(bytes) {
           case 'sample':
             requireEvidence(current !== null, 'CAPTURE_PHASE', 'sample outside a declared phase');
             samples += event.weight;
+            break;
+          case 'page':
+            witnesses += 1;
+            requireEvidence(witnesses <= MAX_PAGE_WITNESSES, 'INPUT_LIMIT',
+              'capture exceeds the page-witness limit');
             break;
           case 'gap':
             requireEvidence(current !== null || event.lostSamples === 0, 'CAPTURE_PHASE',

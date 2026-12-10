@@ -27,6 +27,17 @@ export function fields(value, keys, context) {
   return value;
 }
 
+export function fieldsAllowing(value, required, optional, context) {
+  requireEvidence(value !== null && typeof value === 'object' && !Array.isArray(value),
+    'INVALID_INPUT', `${context} must be an object`);
+  const allowed = new Set([...required, ...optional]);
+  const unknown = Object.keys(value).filter(key => !allowed.has(key));
+  const missing = required.filter(key => !Object.hasOwn(value, key));
+  requireEvidence(!unknown.length && !missing.length, 'INVALID_INPUT',
+    `${context} has unexpected fields [${unknown}] or missing fields [${missing}]`);
+  return value;
+}
+
 export function integer(value, label, min, max) {
   requireEvidence(Number.isSafeInteger(value) && value >= min && value <= max,
     'INVALID_INPUT', `${label} must be an integer in [${min}, ${max}]`);

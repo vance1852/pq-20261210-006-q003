@@ -12,6 +12,15 @@ function firstStartAfter(entries, pc) {
   return low;
 }
 
+export function mappingPageCount(mapping, pageSize) {
+  return Number((mapping.end - mapping.start) / BigInt(pageSize));
+}
+
+// A mapping that claims more pages than this cannot be fully witnessed within a
+// capture budget; rejecting it keeps page arithmetic and the unwitnessed-page
+// listing bounded.
+export const MAX_PAGES_PER_MAPPING = 1 << 22;
+
 class ActiveMappings {
   #byStart = [];
   #byId = new Map();
@@ -53,6 +62,10 @@ class ActiveMappings {
     return true;
   }
 
+  get(id) {
+    return this.#byId.get(id) ?? null;
+  }
+
   at(pc) {
     const entry = this.#byStart[firstStartAfter(this.#byStart, pc) - 1];
     return entry && pc < entry.end ? entry : null;
@@ -61,9 +74,14 @@ class ActiveMappings {
 
 export class MappingEpochs {
   #active = new ActiveMappings();
+  #pageSize;
   #snapshotAt = null;
   #lastGap = null;
   #phase = null;
+
+  constructor(pageSize) {
+    this.#pageSize = pageSize;
+  }
 
   checkpoint() {
     return {
@@ -73,6 +91,25 @@ export class MappingEpochs {
       gapAt: this.#lastGap,
       mappings: this.#active.entries(),
     };
+  }
+
+  // The executable mappings currently installed, with the number of pages each
+  // one exposes. Used to decide how much of a phase's running bytes a set of
+  // witnesses can speak for.
+  inventory() {
+    return this.#inventory().map(mapping => ({
+      mapping: mapping.id,
+      installedAt: mapping.installedAt,
+      image: mapping.image,
+      pages: mappingPageCount(mapping, this.#pageSize),
+    }));
+  }
+
+  #inventory() {
+    return this.#active.entries().map(entry => {
+      const mapping = this.#active.get(entry.id);
+      return { ...mapping, installedAt: entry.installedAt };
+    });
   }
 
   locate(pc) {
@@ -104,7 +141,21 @@ export class MappingEpochs {
           `sequence ${seq} unloads unknown mapping ${event.id} under a complete inventory`);
         break;
       }
+      case 'page': {
+        const mapping = this.#active.get(event.witness.mapping);
+        requireEvidence(mapping, 'MAPPING_CONFLICT',
+          `sequence ${seq} witnesses a mapping that is not active`);
+        const page = event.witness.page;
+        requireEvidence(page < mappingPageCount(mapping, this.#pageSize), 'PAGE_RANGE',
+          `sequence ${seq} witnesses page ${page} beyond mapping ${mapping.id}`);
+        // The witness is bound to this load (installedAt), this page index and
+        // this phase; accepting it never consults an earlier mapping that
+        // happened to occupy the same address.
+        return { witness: { mapping, page, digest: event.witness.digest, phase: this.#phase, seq } };
+      }
       case 'gap':
+        // Losing inventory discards the mapping instances that witnesses were
+        // attached to, so no witness survives into a later sampling period.
         this.#active = new ActiveMappings();
         this.#snapshotAt = null;
         this.#lastGap = seq;
@@ -120,5 +171,6 @@ export class MappingEpochs {
           `sequence ${seq} cannot be joined to an active phase`);
         break;
     }
+    return null;
   }
 }

@@ -2,6 +2,7 @@ import { hex, integer, requireEvidence } from '../common/contracts.js';
 import { MappingEpochs } from '../capture/epochs.js';
 import { MAX_RECORDS, readCapture } from '../capture/protocol.js';
 import { resolveFrames } from './attribution.js';
+import { evaluatePage } from './witness.js';
 
 const MAX_SLICE = 128;
 
@@ -13,6 +14,20 @@ function archivedMapping(mapping) {
     end: hex(mapping.end),
     offset: hex(mapping.offset),
   };
+}
+
+async function explainWitness(witness, header, images) {
+  const position = {
+    sequence: witness.seq,
+    kind: 'page',
+    mapping: witness.mapping.id,
+    page: witness.page,
+    observed: witness.digest === 'absent' ? null : witness.digest,
+  };
+  const image = await images.lookup(witness.mapping.image);
+  if (!image) return { ...position, status: 'insufficient', reason: 'image-unavailable' };
+  if (image.arch !== header.arch) return { ...position, status: 'insufficient', reason: 'wrong-machine' };
+  return { ...position, ...evaluatePage(image, witness.mapping, witness.page, witness.digest, header.pageSize) };
 }
 
 async function explain(event, header, epochs, images) {
@@ -48,15 +63,21 @@ export async function traceWindow(bytes, images, first, last) {
   integer(last, 'last sequence', first, MAX_RECORDS);
   requireEvidence(last - first < MAX_SLICE, 'INPUT_LIMIT', `trace permits at most ${MAX_SLICE} records`);
   const { header, events } = readCapture(bytes);
-  const epochs = new MappingEpochs();
+  const epochs = new MappingEpochs(header.pageSize);
   const records = [];
   let before = null;
   let after = null;
   let seal = null;
   for (const event of events) {
     if (event.seq === first) before = epochs.checkpoint();
-    epochs.accept(event);
-    if (event.seq >= first && event.seq <= last) records.push(await explain(event, header, epochs, images));
+    const accepted = epochs.accept(event);
+    if (event.seq >= first && event.seq <= last) {
+      if (event.kind === 'page' && accepted?.witness) {
+        records.push(await explainWitness(accepted.witness, header, images));
+      } else {
+        records.push(await explain(event, header, epochs, images));
+      }
+    }
     if (event.seq === last) after = epochs.checkpoint();
     if (event.kind === 'seal') seal = event.seq;
   }

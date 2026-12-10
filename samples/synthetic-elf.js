@@ -28,7 +28,7 @@ export function elfBytes({
     { name: 'rig_cycle', offset: 48, size: 16 },
   ],
 } = {}) {
-  const bytes = Buffer.alloc(codeStart + 0x100);
+  const bytes = Buffer.alloc(codeStart + 0x1000);
   bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
   bytes.writeUInt16LE(type, 16);
   bytes.writeUInt16LE(machine, 18);
@@ -44,8 +44,10 @@ export function elfBytes({
   bytes.writeUInt32LE(5, 68);
   bytes.writeBigUInt64LE(BigInt(codeStart), 72);
   bytes.writeBigUInt64LE(codeAddress, 80);
-  bytes.writeBigUInt64LE(0x100n, 96);
-  bytes.writeBigUInt64LE(0x140n, 104);
+  // One complete 4096-byte executable page is file-backed so page witnesses can
+  // name exact bytes rather than a partially backed page.
+  bytes.writeBigUInt64LE(0x1000n, 96);
+  bytes.writeBigUInt64LE(0x1000n, 104);
   bytes.writeBigUInt64LE(0x1000n, 112);
   bytes.writeUInt32LE(4, 120);
   bytes.writeBigUInt64LE(0x180n, 128);

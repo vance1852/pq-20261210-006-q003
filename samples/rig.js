@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const source = fileURLToPath(new URL('../fixtures/native/', import.meta.url));
-const flags = ['-O2', '-Wall', '-Wextra', '-Werror'];
+const flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-Wl,-z,notext'];
 
 export function prepareRig(directory) {
   const observer = join(directory, 'observe-rig');
@@ -16,7 +17,12 @@ export function prepareRig(directory) {
   return {
     images,
     observe(image) {
-      return JSON.parse(execFileSync(observer, [image], { encoding: 'utf8', timeout: 5000 }));
+      const observed = JSON.parse(execFileSync(observer, [image], { encoding: 'utf8', timeout: 5000 }));
+      // The observer prints raw page bytes; digests are computed here so the
+      // fixture stays a plain native program and the capture carries hashes.
+      observed.pages = observed.pages.map(page => createHash('sha256')
+        .update(Buffer.from(page, 'hex')).digest('hex'));
+      return observed;
     },
   };
 }
@@ -77,6 +83,7 @@ export function normalEvents(observed, digest, fuseWeight, trimWeight) {
   return [
     { kind: 'snapshot', mappings: [observedMapping(observed, digest)] },
     { kind: 'begin', phase: 'stabilize' },
+    ...observed.pages.map((page, index) => ({ kind: 'page', mapping: 'rig-code', page: index, digest: page })),
     sample(observed.fuse, fuseWeight, [returnAddress]),
     sample(observed.trim, trimWeight, [returnAddress]),
     { kind: 'end', phase: 'stabilize' },

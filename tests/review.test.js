@@ -36,6 +36,8 @@ test('quality thresholds apply to their own denominators and withhold approval w
     'insufficient-samples', 'loss-over-limit', 'unknown-leaves-over-limit', 'incomplete-stacks',
     'watched-function-over-limit',
   ]);
+  // The watched share is provably over its limit, but thin evidence still
+  // withholds the phase rather than announcing a failure.
   assert.equal(report.phases[0].watch[0].outcome, 'exceeds-limit');
 });
 

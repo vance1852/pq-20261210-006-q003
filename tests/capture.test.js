@@ -169,3 +169,50 @@ test('gap eliminates prior mappings, explicit loads can recover a range before t
   epochs.accept(events[5]);
   assert.deepEqual(epochs.locate(0x60000010n), { reason: 'unmapped', snapshotAt: 6, gapAt: 3 });
 });
+
+test('page witnesses require an active mapping, a page inside it and a digest or absent', () => {
+  const digest = 'a'.repeat(64);
+  const events = parsed(encode([
+    { kind: 'snapshot', mappings: [map] },
+    begin,
+    { kind: 'page', mapping: 'main', page: 0, digest },
+    { kind: 'page', mapping: 'main', page: 0, digest: 'absent' },
+    end,
+  ]));
+  assert.equal(events[2].witness.mapping, 'main');
+  assert.equal(events[2].witness.page, 0);
+  assert.equal(events[3].witness.digest, 'absent');
+  assert.throws(() => parsed(encode([
+    { kind: 'snapshot', mappings: [map] }, begin,
+    { kind: 'page', mapping: 'main', page: 0, digest: 'XYZ' }, end,
+  ])), /lowercase SHA-256/);
+  const epochs = new MappingEpochs(4096);
+  epochs.accept(events[0]);
+  assert.throws(() => epochs.accept(events[2] ? {
+    ...events[2], witness: { ...events[2].witness, page: 5 },
+  } : null), { code: 'PAGE_RANGE' });
+  assert.throws(() => epochs.accept({
+    kind: 'page', seq: 9, witness: { mapping: 'never', page: 0, digest },
+  }), { code: 'MAPPING_CONFLICT' });
+  assert.equal(epochs.accept(events[2]).witness.digest, digest);
+});
+
+test('a witness belongs to the load in which it was taken, not a reused address', () => {
+  const digest = 'b'.repeat(64);
+  const events = parsed(encode([
+    { kind: 'snapshot', mappings: [map] },
+    { kind: 'unmap', id: 'main' },
+    { kind: 'map', mapping: logicalMap(image, 0x60000000n, 'main') },
+    begin,
+    { kind: 'page', mapping: 'main', page: 0, digest },
+    end,
+  ]));
+  const epochs = new MappingEpochs(4096);
+  epochs.accept(events[0]);
+  epochs.accept(events[1]);
+  epochs.accept(events[2]);
+  const { witness } = epochs.accept(events[4]);
+  // The same id and address now identify a later installation.
+  assert.equal(witness.mapping.installedAt, 3);
+  assert.equal(witness.digest, digest);
+});

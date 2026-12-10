@@ -11,10 +11,12 @@ Usage:
   node bin/airbench.js --vault DIRECTORY inspect CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY replay CASE [REVISION]
   node bin/airbench.js --vault DIRECTORY trace CASE REVISION FIRST_SEQUENCE LAST_SEQUENCE
+  node bin/airbench.js --vault DIRECTORY witness CASE REVISION MAPPING PAGE_INDEX
   node bin/airbench.js --vault DIRECTORY compare BASE_CASE BASE_REVISION CANDIDATE_CASE CANDIDATE_REVISION
 
 Revision 0 is the expected revision for a new case. A comparison uses two explicit revisions.
-Show returns phase decisions. Inspect returns the full attribution evidence.
+Show returns phase decisions and running-page witnesses. Inspect returns the full attribution evidence.
+Witness republishes one archived page witness, its load slide and the exact expected bytes.
 `;
 
 function revision(value, optional = false, zeroAllowed = false) {
@@ -33,6 +35,7 @@ const counts = new Map([
   ['inspect', [1, 2]],
   ['replay', [1, 2]],
   ['trace', [4, 4]],
+  ['witness', [4, 4]],
   ['compare', [4, 4]],
 ]);
 
@@ -65,6 +68,9 @@ async function run(args) {
       requireEvidence(/^[1-9][0-9]{0,4}$/.test(third) && /^[1-9][0-9]{0,4}$/.test(fourth),
         'USAGE', 'trace sequence bounds must be positive integers');
       return vault.trace(first, revision(second), Number(third), Number(fourth));
+    case 'witness':
+      requireEvidence(/^(0|[1-9][0-9]{0,9})$/.test(fourth), 'USAGE', 'page index must be a non-negative integer');
+      return vault.witness(first, revision(second), third, Number(fourth));
     case 'compare':
       return vault.compare(first, revision(second), third, revision(fourth));
   }

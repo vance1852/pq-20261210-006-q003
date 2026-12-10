@@ -1,6 +1,7 @@
 import { hex, MAX_ADDRESS, orderedText, requireEvidence } from '../common/contracts.js';
 import { MappingEpochs } from '../capture/epochs.js';
 import { readCapture } from '../capture/protocol.js';
+import { PageEvidence, phaseWitnessSummary } from './witness.js';
 
 const MAX_PHASE_SYMBOLS = 4096;
 const MAX_CAPTURE_SYMBOLS = 8192;
@@ -36,6 +37,9 @@ async function resolveFrame(frame, header, epochs, images) {
   evidence.image = mapping.image;
   evidence.mapping = mapping.id;
   evidence.installedAt = mapping.installedAt;
+  // The page a frame occupied is known as soon as its mapping is, even if the
+  // file cannot attribute the address; sampling coverage still relies on it.
+  evidence.page = Number((lookup - mapping.start) / BigInt(header.pageSize));
   const image = await images.lookup(mapping.image);
   if (!image) return { ...evidence, reason: 'image-unavailable' };
   evidence.buildId = image.buildId;
@@ -140,30 +144,42 @@ class PhaseEvidence {
 
 export async function attributeCapture(bytes, images) {
   const { header, events } = readCapture(bytes);
-  const epochs = new MappingEpochs();
+  const epochs = new MappingEpochs(header.pageSize);
+  const witnesses = new PageEvidence(header);
   const phases = new Map(header.phases.map(phase => [phase.id, new PhaseEvidence()]));
   let distinct = 0;
   let seal = null;
   for (const event of events) {
-    epochs.accept(event);
+    const accepted = epochs.accept(event);
+    if (event.kind === 'begin' || event.kind === 'snapshot' || event.kind === 'map') {
+      witnesses.observeInventory(event.kind === 'begin' ? event.phase : epochs.checkpoint().phase,
+        epochs.inventory());
+    }
     if (event.kind === 'sample') {
       const frames = await resolveFrames(event.frames, header, epochs, images);
+      for (const frame of frames) witnesses.observeFrame(event.phase, frame);
       distinct += phases.get(event.phase).addSample(event, frames);
       requireEvidence(distinct <= MAX_CAPTURE_SYMBOLS, 'INPUT_LIMIT',
         'capture exceeds the distinct phase and function limit');
     } else if (event.kind === 'gap' && event.phase) {
       phases.get(event.phase).addGap(event);
+    } else if (event.kind === 'page' && accepted?.witness) {
+      const { mapping, page, digest, phase } = accepted.witness;
+      await witnesses.add(mapping, page, digest, event.seq, phase, images);
     } else if (event.kind === 'seal') {
       seal = { sequence: event.seq, observed: event.samples, lost: event.lostSamples };
     }
   }
+  const witnessEvents = witnesses.finish();
   return {
     header,
     seal,
     sources: images.evidence(),
+    witnesses: witnessEvents,
     phases: header.phases.map(phase => ({
       ...phase,
       ...phases.get(phase.id).summarize(),
+      pageWitnesses: phaseWitnessSummary(witnessEvents, phase.id),
     })),
   };
 }

@@ -1,22 +1,36 @@
-import { hex, MAX_ADDRESS, requireEvidence } from '../common/contracts.js';
+import { hex, MAX_ADDRESS, requireEvidence, sha256 } from '../common/contracts.js';
 
 const ELF_HEADER = 64;
 const PROGRAM_HEADER = 56;
 const SECTION_HEADER = 64;
 const SYMBOL_ENTRY = 24;
+const RELA_ENTRY = 24;
+const REL_ENTRY = 16;
 const PT_LOAD = 1;
 const PT_NOTE = 4;
 const SHT_SYMTAB = 2;
 const SHT_STRTAB = 3;
+const SHT_RELA = 4;
 const SHT_NOTE = 7;
 const SHT_NOBITS = 8;
+const SHT_REL = 9;
 const SHT_DYNSYM = 11;
 const MAX_HEADERS = 4096;
 const MAX_EXECUTABLE_LOADS = 128;
 const MAX_SYMBOLS = 100000;
+const MAX_RELOCATIONS = 100000;
 const MAX_NOTE_BYTES = 64 * 1024;
 const MACHINES = new Map([[62, 'x86_64'], [183, 'aarch64']]);
-const utf8Symbols = new TextDecoder('utf-8', { fatal: true });
+// Absolute relocations the loader writes into file-backed executable pages. The
+// resulting bytes are a permitted transformation of the file page for this load.
+// Symbol-based kinds are excluded: their value depends on the runtime symbol
+// resolution and cannot be recomputed from the image alone, so such pages stay
+// unverifiable instead of being guessed.
+const ABSOLUTE_RELOCATIONS = new Map([
+  ['x86_64', new Map([[1, 'absolute'], [8, 'relative'], [37, 'relative']])],
+  ['aarch64', new Map([[257, 'absolute'], [1027, 'relative'], [1032, 'relative']])],
+]);
+const UTF8_SYMBOLS = new TextDecoder('utf-8', { fatal: true });
 
 function expect(condition, detail) {
   requireEvidence(condition, 'INVALID_ELF', detail);
@@ -160,7 +174,7 @@ function symbolName(bytes, table, offset) {
   const terminator = bytes.subarray(start, Math.min(end, start + 513)).indexOf(0);
   expect(terminator >= 0, 'function symbol name is unbounded or too long');
   try {
-    const name = utf8Symbols.decode(bytes.subarray(start, start + terminator));
+    const name = UTF8_SYMBOLS.decode(bytes.subarray(start, start + terminator));
     return name && !/[\x00-\x1f\x7f]/.test(name) ? name : null;
   } catch {
     return null;
@@ -204,6 +218,42 @@ function functionSymbols(bytes, sectionTable, loads) {
   });
 }
 
+// Collects loader-applied absolute relocations whose destination lies in
+// file-backed executable memory. These are the only byte differences between
+// the image file and the loaded page that this tool can prove for a given load
+// slide; a page digest matching the transformed bytes is explained by it.
+// Relocation kinds not modeled here are kept as entries with a null kind so a
+// page that contains one is reported unverifiable instead of being guessed.
+function relocations(bytes, sectionTable, loads, arch) {
+  const kinds = ABSOLUTE_RELOCATIONS.get(arch);
+  const entries = [];
+  let total = 0;
+  const executable = place => loads.some(segment =>
+    place >= segment.address && place < segment.address + segment.length);
+  for (const section of sectionTable) {
+    if (section.type !== SHT_RELA && section.type !== SHT_REL) continue;
+    const entrySize = section.type === SHT_RELA ? BigInt(RELA_ENTRY) : BigInt(REL_ENTRY);
+    if (section.entrySize !== entrySize || section.size % entrySize !== 0n) {
+      expect(false, 'invalid ELF relocation table');
+    }
+    total += Number(section.size) / Number(entrySize);
+    expect(total <= MAX_RELOCATIONS, 'ELF exceeds the relocation limit');
+    const end = section.start + Number(section.size);
+    for (let offset = section.start; offset < end; offset += Number(entrySize)) {
+      const place = bytes.readBigUInt64LE(offset);
+      if (!executable(place)) continue;
+      const type = Number(bytes.readBigUInt64LE(offset + 8) & 0xffffffffn);
+      // A REL entry keeps its addend in memory, not in the table, so the loaded
+      // value cannot be reconstructed here. Such a page is left unverifiable.
+      const kind = section.type === SHT_RELA ? kinds.get(type) ?? null : null;
+      const addend = section.type === SHT_RELA ? Number(bytes.readBigInt64LE(offset + 16)) : 0;
+      entries.push({ place, kind, addend });
+    }
+  }
+  entries.sort((a, b) => a.place < b.place ? -1 : a.place > b.place ? 1 : 0);
+  return entries;
+}
+
 function symbolRegions(symbols) {
   const edges = symbols.flatMap(symbol => [
     { point: symbol.start, begin: true, symbol },
@@ -241,6 +291,41 @@ function regionAt(regions, virtualAddress) {
   return region && virtualAddress < region.end ? region : null;
 }
 
+// Returns the exact file-backed contents of a page of a mapping, or null when
+// the page is only partially file-backed. The page starts at `offset` in the
+// image and the caller bounds it by the mapping extent, so shared pages outside
+// the executable segment still have a well-defined expected content.
+function pageBytes(bytes, offset, pageSize) {
+  const start = Number(offset);
+  const end = start + pageSize;
+  if (start < 0 || end > bytes.length) return null;
+  return bytes.subarray(start, end);
+}
+
+// Applies the absolute relocations this image declares to one file page, giving
+// the bytes a loader would leave in memory at the given slide. Only 8-byte
+// destinations fully inside the page are applied; anything else, and any page
+// containing a relocation kind whose value cannot be derived from the image,
+// leaves the page unverifiable rather than partially modelled.
+function relocatedPage(bytes, fileOffset, pageSize, entries, slide) {
+  const start = Number(fileOffset);
+  const end = start + pageSize;
+  if (start < 0 || end > bytes.length) return null;
+  const page = Buffer.from(bytes.subarray(start, end));
+  let complete = true;
+  for (const { place, kind, addend } of entries) {
+    const within = place - BigInt(start);
+    if (within < 0n || within + 8n > BigInt(pageSize)) continue;
+    if (kind === null) {
+      complete = false;
+      continue;
+    }
+    const value = kind === 'relative' ? BigInt(addend) + slide : BigInt(addend);
+    page.writeBigUInt64LE(BigInt.asUintN(64, value), Number(within));
+  }
+  return complete ? page : null;
+}
+
 export function inspectElf(bytes) {
   const info = header(bytes);
   const { loads, notes } = programs(bytes, info);
@@ -248,12 +333,22 @@ export function inspectElf(bytes) {
   const buildId = buildIdentity(bytes, notes, sectionTable);
   const symbols = functionSymbols(bytes, sectionTable, loads);
   const regions = symbolRegions(symbols);
+  const relocationsEntries = relocations(bytes, sectionTable, loads, info.arch);
   return {
     arch: info.arch,
     type: info.type,
     buildId,
     loads,
     symbolCount: symbols.length,
+    pageAt(fileOffset, pageSize) {
+      const page = pageBytes(bytes, fileOffset, pageSize);
+      return page === null ? null : sha256(page);
+    },
+    relocatedPageAt(fileOffset, pageSize, slide) {
+      const page = relocatedPage(bytes, fileOffset, pageSize, relocationsEntries, slide);
+      return page === null ? null : sha256(page);
+    },
+    relocationCount: relocationsEntries.length,
     symbolAt(virtualAddress) {
       const region = regionAt(regions, virtualAddress);
       if (!region) return { reason: 'no-symbol' };

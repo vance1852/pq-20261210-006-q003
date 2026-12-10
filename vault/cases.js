@@ -4,12 +4,13 @@ import {
   boundedRead, decode, digestId, fields, identifier, integer, jsonBytes, MIB,
   parseJson, requireEvidence, sha256,
 } from '../common/contracts.js';
-import { CAPTURE_LIMIT } from '../capture/protocol.js';
+import { CAPTURE_LIMIT, readCapture } from '../capture/protocol.js';
 import { ImageCatalog } from '../images/catalog.js';
 import { attributeCapture } from '../resolve/attribution.js';
 import { traceWindow } from '../resolve/trace.js';
 import { compareReleases } from '../review/compare.js';
 import { POLICY_LIMIT, qualify, readPolicy } from '../review/qualification.js';
+import { evaluatePage } from '../resolve/witness.js';
 import { fetchObject, publishFile, readMaybe, storeObject } from './files.js';
 
 const RESULT_LIMIT = 48 * MIB;
@@ -66,8 +67,10 @@ export function reviewSummary(record, report) {
       resolved: phase.resolved,
       completeStacks: phase.completeStacks,
       rates: phase.rates,
+      witness: phase.witness,
       watch: phase.watch,
     })),
+    witnesses: report.witnesses,
   };
 }
 
@@ -101,6 +104,7 @@ export class CaseVault {
       header: attribution.header,
       seal: attribution.seal,
       sources: attribution.sources,
+      witnesses: attribution.witnesses,
       policyDigest: sha256(policyBytes),
       qualification: qualify(attribution, policy),
     };
@@ -238,6 +242,49 @@ export class CaseVault {
     requireEvidence(timeline.run === receipt.run && timeline.interval.sealedAt === report.seal.sequence,
       'EVIDENCE_INTEGRITY', 'trace window belongs to a different sealed capture');
     return { caseId, revision: receipt.revision, receipt: receipt.digest, ...timeline };
+  }
+
+  // Re-checks one page witness against the archived image and republishes the
+  // exact expected bytes so an off-site engineer can confirm both the load slide
+  // and any real digest difference without holding the original capture. The
+  // result is recomputed from the stored digest and bytes, not echoed from the
+  // prior report.
+  async witness(caseId, revision, mappingId, pageIndex) {
+    const { receipt, report } = await this.read(caseId, revision);
+    identifier(mappingId, 'mapping id');
+    integer(pageIndex, 'page index', 0, 0xffffffff);
+    const groups = report.witnesses.mappings.filter(mapping => mapping.mapping === mappingId);
+    requireEvidence(groups.length, 'CASE_NOT_FOUND', `case ${caseId} has no witness for mapping ${mappingId}`);
+    const group = groups.find(item => item.pages.some(page => page.index === pageIndex));
+    requireEvidence(group, 'CASE_NOT_FOUND',
+      `mapping ${mappingId} has no witness for page ${pageIndex}`);
+    const stored = group.pages.find(item => item.index === pageIndex);
+    const capture = await this.#get('capture', receipt.capture);
+    const { header, events } = readCapture(capture);
+    const mapping = { id: group.mapping, image: group.image, start: BigInt(group.start), end: BigInt(group.end),
+      offset: BigInt(group.offset) };
+    const location = [...events].find(event => event.seq === stored.seq && event.kind === 'page');
+    requireEvidence(location, 'EVIDENCE_INTEGRITY',
+      `page witness at sequence ${stored.seq} is missing from the archived capture`);
+    const archived = await this.#catalog.read(group.image);
+    requireEvidence(archived, 'EVIDENCE_INTEGRITY', `witnessed image ${group.image} is unavailable`);
+    const page = evaluatePage(archived.image, mapping, pageIndex, location.witness.digest, header.pageSize);
+    requireEvidence(page.observed === stored.observed && page.status === stored.status,
+      'EVIDENCE_INTEGRITY', `page witness at sequence ${stored.seq} no longer reproduces`);
+    return {
+      caseId,
+      revision: receipt.revision,
+      receipt: receipt.digest,
+      mapping: group.mapping,
+      image: group.image,
+      pageSize: header.pageSize,
+      phase: group.phase,
+      installedAt: group.installedAt,
+      sequence: stored.seq,
+      slide: group.slide,
+      slideStatus: group.slideStatus,
+      page,
+    };
   }
 
   async compare(baseCase, baseRevision, candidateCase, candidateRevision) {

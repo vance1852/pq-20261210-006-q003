@@ -154,3 +154,39 @@ test('receipt chain detects rewritten predecessors and revision gaps', async t =
   await unlink(join(directory, '0001.json'));
   await assert.rejects(vault.history('chain'), { code: 'EVIDENCE_INTEGRITY', message: /missing or unexpected revision/ });
 });
+
+test('a differing page can be re-verified off-site while intact siblings still review', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'airbench-witness-vault-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const vault = new CaseVault(join(directory, 'vault'));
+  const policy = join(directory, 'policy.json');
+  await writeFile(policy, jsonBytes(makePolicy()));
+  const first = join(directory, 'first.so');
+  const second = join(directory, 'second.so');
+  const firstBytes = elfBytes();
+  const secondBytes = elfBytes({ identity: 0xcd });
+  await writeFile(first, firstBytes);
+  await writeFile(second, secondBytes);
+  const firstImage = (await vault.register(first)).digest;
+  const secondImage = (await vault.register(second)).digest;
+  const goodPage = sha256(firstBytes.subarray(0x1000, 0x2000));
+  const capture = join(directory, 'witnessed.ndjson');
+  await writeFile(capture, makeCapture(makeHeader('run-w', 'v1'), [
+    { kind: 'snapshot', mappings: [
+      logicalMap(firstImage, 0x60000000n, 'good'), logicalMap(secondImage, 0x80000000n, 'bad'),
+    ] },
+    { kind: 'begin', phase: 'stabilize' },
+    { kind: 'page', mapping: 'good', page: 0, digest: goodPage },
+    { kind: 'page', mapping: 'bad', page: 0, digest: '0'.repeat(64) },
+    sample(logicalPc(16), 3), sample(logicalPc(32), 17),
+    { kind: 'end', phase: 'stabilize' },
+  ]));
+  const committed = await vault.commit('witnessed', 0, capture, policy);
+  const proof = await vault.witness('witnessed', committed.revision, 'good', 0);
+  assert.equal(proof.page.status, 'match');
+  assert.equal(proof.page.observed, proof.page.expected);
+  const differing = await vault.witness('witnessed', committed.revision, 'bad', 0);
+  assert.equal(differing.page.status, 'mismatch');
+  assert.notEqual(differing.page.observed, differing.page.expected);
+  await assert.rejects(vault.witness('witnessed', committed.revision, 'good', 5), { code: 'CASE_NOT_FOUND' });
+});

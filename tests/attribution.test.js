@@ -123,11 +123,14 @@ test('architecture disagreement, unmapped file padding and zero return remain di
   const right = await add(elfBytes());
   const wrong = await add(elfBytes({ machine: 183 }));
   const otherBase = 0x70000000n;
+  const wide = { ...logicalMap(right.digest), end: '0x60002000' };
   const data = shaped([
-    { kind: 'snapshot', mappings: [logicalMap(right.digest), logicalMap(wrong.digest, otherBase, 'other')] },
+    { kind: 'snapshot', mappings: [wide, logicalMap(wrong.digest, otherBase, 'other')] },
     begin,
     sample(logicalPc(16, otherBase), 2),
-    sample(logicalPc(256), 3),
+    // 0x60001000 is inside the declared mapping but past its one file-backed
+    // executable page, so it has no file bytes to attribute.
+    sample('0x60001000', 3),
     sample(logicalPc(16), 4, ['0x0']),
     end,
   ]);
